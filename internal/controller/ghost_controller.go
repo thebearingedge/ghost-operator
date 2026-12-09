@@ -73,9 +73,48 @@ func (r *GhostReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	var (
+		isPvcReady        = false
+		isDeploymentReady = false
+		isServiceReady    = false
+	)
+
 	log.Info("Reconciling Ghost", "imageTag", ghost.Spec.ImageTag, "team", ghost.ObjectMeta.Namespace)
 
+	if err := r.addPvcIfNotExists(ctx, ghost); err != nil {
+		log.Error(err, "Failed to add PVC for Ghost")
+		addCondition(&ghost.Status, "PVCNotReady", metav1.ConditionFalse, "PVCNotReady", "Failed to add PVC for Ghost")
+		return ctrl.Result{}, err
+	} else {
+		isPvcReady = true
+	}
+
+	if err := r.addOrUpdateDeployment(ctx, ghost); err != nil {
+		log.Error(err, "failed to add or update Deployment for Ghost")
+		addCondition(&ghost.Status, "DeploymentNotReady", metav1.ConditionFalse, "DeploymentNotReady", "Failed to add or update Deployment for Ghost")
+		return ctrl.Result{}, err
+	} else {
+		isDeploymentReady = true
+	}
+
+	if err := r.addServiceIfNotExists(ctx, ghost); err != nil {
+		log.Error(err, "Failed to add Service for Ghost")
+		addCondition(&ghost.Status, "ServiceNotReady", metav1.ConditionFalse, "ServiceNotReady", "Failed to add Service for Ghost")
+		return ctrl.Result{}, err
+	} else {
+		isServiceReady = true
+	}
+
+	if isPvcReady && isDeploymentReady && isServiceReady {
+		addCondition(&ghost.Status, "GhostReady", metav1.ConditionTrue, "AllSubresourcesReady", "All subresources are ready")
+	}
+
 	log.Info("Reconciliation complete")
+
+	if err := r.updateStatus(ctx, ghost); err != nil {
+		log.Error(err, "Failed to update Ghost status")
+		return ctrl.Result{}, err
+	}
 
 	return ctrl.Result{}, nil
 }
@@ -190,6 +229,14 @@ func (r *GhostReconciler) addServiceIfNotExists(ctx context.Context, ghost *blog
 	return nil
 }
 
+func (r *GhostReconciler) updateStatus(ctx context.Context, ghost *blogv1.Ghost) error {
+	if err := r.Status().Update(ctx, ghost); err != nil {
+		return fmt.Errorf("updating ghost status: %w", err)
+	}
+
+	return nil
+}
+
 func createGhostPvc(ghost *blogv1.Ghost, pvcName string) *corev1.PersistentVolumeClaim {
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -240,7 +287,7 @@ func createGhostDeployment(ghost *blogv1.Ghost) *appsv1.Deployment {
 							Env: []corev1.EnvVar{
 								{
 									Name:  "NODE_ENV",
-									Value: "production",
+									Value: "development",
 								},
 								{
 									Name:  "database__connection__filename",
@@ -296,6 +343,28 @@ func createGhostService(ghost *blogv1.Ghost) *corev1.Service {
 			},
 		},
 	}
+}
+
+func addCondition(status *blogv1.GhostStatus, conditionType string, statusType metav1.ConditionStatus, reason string, message string) {
+	for i, condition := range status.Conditions {
+		if condition.Type == conditionType {
+			status.Conditions[i].Status = statusType
+			status.Conditions[i].Reason = reason
+			status.Conditions[i].Message = message
+			status.Conditions[i].LastTransitionTime = metav1.Now()
+			return
+		}
+	}
+
+	condition := metav1.Condition{
+		Type:               conditionType,
+		Status:             statusType,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: metav1.Now(),
+	}
+
+	status.Conditions = append(status.Conditions, condition)
 }
 
 // SetupWithManager sets up the controller with the Manager.
